@@ -27,7 +27,7 @@ import {
 import * as ownership from "../../safety/ownership.js";
 
 const compartmentField = (z) =>
-  CompartmentOcid.default(config.defaultCompartmentOcid ?? undefined);
+  config.defaultCompartmentOcid ? CompartmentOcid.prefault(config.defaultCompartmentOcid) : CompartmentOcid;
 
 export const fn_list_applications = {
   description: "List Functions Applications in a compartment.",
@@ -201,7 +201,7 @@ export const fn_invoke = {
   input: z.object({
     functionId: FunctionOcid,
     invokeEndpoint: z.string().url().describe("From fn_get_function.invokeEndpoint"),
-    body: z.union([z.string(), z.record(z.unknown())]).optional(),
+    body: z.union([z.string(), z.record(z.string(), z.unknown())]).optional(),
     fnIntent: z.enum(["httprequest", "cloudevent"]).default("httprequest"),
     fnInvokeType: z.enum(["sync", "detached"]).default("sync"),
   }),
