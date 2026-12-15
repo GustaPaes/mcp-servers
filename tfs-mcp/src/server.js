@@ -36,6 +36,7 @@ import {
   toolReviewPR,
   toolCreatePR,
   toolUpdatePR,
+  toolSetPRVote,
   toolAddPRComment,
   toolResolvePRThread,
   toolCommentReviewFindings,
@@ -383,6 +384,8 @@ export const TOOL_DEFS = [
       properties: {
         source_branch: { type: "string", description: "Branch de origem, sem refs/heads/." },
         target_branch: { type: "string", description: "Branch de destino, sem refs/heads/." },
+        auto_complete: { type: "boolean", description: "Ativa a conclusão automática após as políticas do TFS. Ignorado em rascunhos." },
+        delete_source_branch: { type: "boolean", description: "Solicita exclusão da origem após a conclusão automática. Preserva origens protegidas ou compartilhadas." },
         isDraft: { type: "boolean", description: "Cria como Draft quando true ou Ready quando false; omitido preserva o padrao do servidor. O estado solicitado e confirmado por leitura." },
         repo: { type: "string" },
         titulo: { type: "string", description: "Titulo obrigatoriamente em portugues." },
@@ -397,6 +400,22 @@ export const TOOL_DEFS = [
         ...MutationControlsSchema,
       },
       required: ["source_branch", "target_branch", "titulo", "resumo"],
+    },
+  },
+  {
+    name: "tfs_set_pr_vote",
+    title: "Set Pull Request Vote",
+    description: "Registra aprovação, rejeição ou espera pelo autor no PR com a identidade autenticada. Não conclui o PR.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: ["number", "string"] },
+        repo: { type: "string" },
+        decision: { type: "string", enum: ["approve", "reject", "waiting_for_author"] },
+        expected_sha: { type: "string", pattern: "^[0-9a-fA-F]{40}$", description: "SHA completo da origem revisada." },
+        ...MutationControlsSchema,
+      },
+      required: ["id", "decision"],
     },
   },
   {
@@ -957,6 +976,7 @@ const TOOL_HANDLERS = {
   tfs_query_work_items: (args) => toolQueryWorkItems(args),
   tfs_create_pr: (args) => toolCreatePR(args),
   tfs_update_pr: (args) => toolUpdatePR(args),
+  tfs_set_pr_vote: (args) => toolSetPRVote(args),
   tfs_list_prs: (args) => toolListPRs(args),
   tfs_prepare_pr_review: (args) => toolPreparePRReview(args),
   tfs_release_readiness: (args) => toolReleaseReadiness(args),

@@ -2,12 +2,16 @@
  * tools/pull-request.js — PR tools: list, get, review, add comment, prepare PR review.
  */
 import { z } from "zod";
-import { tfsGet, tfsGetAbsoluteText, tfsPost, tfsPatch } from "../tfs-client.js";
+import { tfsGet, tfsGetAbsoluteText, tfsGetPage, tfsPost, tfsPatch, tfsPut } from "../tfs-client.js";
 import {
   buildProjectUrl,
   getConfiguredRepositories,
   getDefaultRepository,
   getRepositoryCandidates,
+  getTfsScope,
+  PR_AUTO_COMPLETE,
+  PR_KEEP_BRANCHES,
+  TFS_URL,
 } from "../config.js";
 import { formatPR, resolveRepository, normalizePullRequestRef } from "../formatters.js";
 import { runPatternChecks, scoreReview } from "../rules.js";
@@ -446,6 +450,8 @@ function parsePortuguesePRInput(args, { includeBranches }) {
       ? {
           source_branch: z.string().min(1),
           target_branch: z.string().min(1),
+          auto_complete: z.boolean().optional(),
+          delete_source_branch: z.boolean().optional(),
         }
       : { id: z.union([z.number(), z.string()]) }),
     repo: z.string().optional(),
@@ -497,11 +503,63 @@ async function confirmRequestedDraftState(repository, pullRequestId, expected) {
   return { isDraft: persisted.isDraft };
 }
 
+async function mayDeleteSource(repository, pr) {
+  const ref = pr.sourceRefName;
+  const name = ref.replace(/^refs\/heads\//, "");
+  if (PR_KEEP_BRANCHES.some(rule => rule.endsWith("*") ? name.startsWith(rule.slice(0, -1)) : name === rule)) return false;
+
+  const path = `/git/repositories/${repository}`;
+  const [repo, refs, policies, sources, targets] = await Promise.all([
+    tfsGet(path),
+    tfsGet(`${path}/refs`, { filter: ref.slice(5) }),
+    tfsGet("/git/policy/configurations", { repositoryId: pr.repository.id, refName: ref, "api-version": "7.0-preview.1" }),
+    ...["sourceRefName", "targetRefName"].map(field => tfsGet(`${path}/pullrequests`, {
+      "searchCriteria.status": "active", [`searchCriteria.${field}`]: ref, "$top": 2,
+    })),
+  ]);
+  const source = refs.value.find(item => item.name === ref);
+  return Boolean(repo.defaultBranch && repo.defaultBranch !== ref && source && !source.isLocked &&
+    !policies.value.some(policy => policy.isEnabled && policy.isBlocking) &&
+    sources.value.length === 1 && sources.value[0].pullRequestId === pr.pullRequestId && targets.value.length === 0);
+}
+
+async function setCompletion(repository, pr, requestDeletion, summary) {
+  const endpoint = `/git/repositories/${repository}/pullrequests/${pr.pullRequestId}`;
+  let deleteSourceBranch = false;
+  if (requestDeletion) {
+    try {
+      deleteSourceBranch = await mayDeleteSource(repository, pr);
+    } catch {
+      summary.warnings.push("Não foi possível conferir a proteção da origem. A branch será preservada.");
+    }
+  }
+  try {
+    const current = await tfsGet(endpoint);
+    if (!pr.createdBy?.id || current.status !== "active" || current.isDraft ||
+        current.sourceRefName !== pr.sourceRefName || current.targetRefName !== pr.targetRefName ||
+        current.createdBy?.id !== pr.createdBy.id) throw new Error("PR alterado.");
+    await tfsPatch(endpoint, {
+      autoCompleteSetBy: { id: pr.createdBy.id },
+      completionOptions: { deleteSourceBranch, bypassPolicy: false, transitionWorkItems: false },
+    });
+    const saved = await tfsGet(endpoint);
+    if ((saved.status !== "completed" && saved.autoCompleteSetBy?.id !== pr.createdBy.id) ||
+        Boolean(saved.completionOptions?.deleteSourceBranch) !== deleteSourceBranch) throw new Error("Não confirmado.");
+    return { autoComplete: true, deleteSourceBranch, status: saved.status };
+  } catch {
+    summary.partial = true;
+    summary.warnings.push("PR criado. Confira a conclusão automática no TFS antes de repetir a operação.");
+    return {};
+  }
+}
+
 export async function toolCreatePR(args) {
   const input = parsePortuguesePRInput(args, { includeBranches: true });
   const repository = resolveRepo(input.repo);
   const sourceBranch = input.source_branch.replace(/^refs\/heads\//, "");
   const targetBranch = input.target_branch.replace(/^refs\/heads\//, "");
+  const autoComplete = !input.isDraft && (input.auto_complete ?? PR_AUTO_COMPLETE);
+  const requestDeletion = autoComplete && (input.delete_source_branch ?? true);
   const description = buildPortuguesePRDescription(input);
   const controls = normalizeMutationControls(input);
   const context = getRequestContext();
@@ -512,6 +570,7 @@ export async function toolCreatePR(args) {
     operation: "create pull request",
     changes: {
       title: input.titulo, description, workItemIds: input.work_item_ids ?? [],
+      ...(autoComplete ? { autoComplete, deleteSourceBranchIfAllowed: requestDeletion } : {}),
       ...(input.isDraft === undefined ? {} : { isDraft: input.isDraft }),
     },
     controls,
@@ -539,17 +598,70 @@ export async function toolCreatePR(args) {
         pullRequestId: result.pullRequestId,
         workItemIds: input.work_item_ids,
       });
+      const draft = await confirmRequestedDraftState(repository, result.pullRequestId, input.isDraft);
+      const summary = summarizeWorkItemLinkMutation(workItemLinks);
+      const completion = autoComplete && !result.isDraft && !summary.partial
+        ? await setCompletion(repository, result, requestDeletion, summary) : {};
       return {
         pullRequestId: result.pullRequestId,
         title: result.title,
         repository,
         sourceBranch,
         targetBranch,
-        ...await confirmRequestedDraftState(repository, result.pullRequestId, input.isDraft),
+        ...draft,
+        ...completion,
         delivery: deliveryChecklist(),
-        ...summarizeWorkItemLinkMutation(workItemLinks),
+        ...summary,
         url: `${buildProjectUrl(`/_git/${repository}/pullrequest/${result.pullRequestId}`)}`,
       };
+    },
+  });
+}
+
+const reviewVotes = { approve: 10, reject: -10, waiting_for_author: -5 };
+
+export async function toolSetPRVote(args) {
+  const decision = z.enum(["approve", "reject", "waiting_for_author"]).parse(args.decision);
+  const { repository, pr, parsedRef } = await resolvePullRequestTarget(args.id, args.repo);
+  const sha = pr.lastMergeSourceCommit?.commitId;
+  if (pr.status !== "active" || !sha || (args.expected_sha && args.expected_sha.toLowerCase() !== sha.toLowerCase()))
+    throw new Error("PR inativo ou revisão de origem divergente. Releia o PR antes de decidir.");
+
+  const { collection } = getTfsScope();
+  const { data } = await tfsGetPage("/connectionData", { "api-version": "7.0-preview.1" }, {
+    baseUrl: `${TFS_URL}/${encodeURIComponent(collection)}/_apis`,
+  });
+  const reviewer = z.string().uuid().parse(data.authenticatedUser?.id);
+  const vote = reviewVotes[decision];
+  const current = pr.reviewers?.find(item => item.id === reviewer)?.vote;
+  const controls = normalizeMutationControls(args);
+  const { sourceBranch, targetBranch } = formatPR(pr);
+  const impact = detectHighImpact(repository, sourceBranch, targetBranch);
+  const plan = buildMutationPlan({
+    tool: "tfs_set_pr_vote",
+    target: { pullRequestId: parsedRef.id, repository, sourceBranch, targetBranch },
+    operation: "set authenticated reviewer vote",
+    changes: { decision, previousVote: current ?? 0, vote, sha },
+    controls, highImpact: impact.highImpact, highImpactMatch: impact.match,
+    highImpactConfirmation: String(parsedRef.id),
+    authAlias: getRequestContext().authAlias, repo: repository,
+  });
+  return executeGuardedMutation({
+    plan, controls,
+    apply: async () => {
+      const endpoint = `/git/repositories/${repository}/pullrequests/${parsedRef.id}`;
+      if (current !== vote) {
+        const latest = await tfsGet(endpoint);
+        if (latest.status !== "active" || latest.lastMergeSourceCommit?.commitId !== sha ||
+            latest.targetRefName !== pr.targetRefName || latest.reviewers?.find(item => item.id === reviewer)?.vote !== current)
+          throw new Error("O PR ou seu voto mudou durante a revisão. Releia o PR.");
+        await tfsPut(`${endpoint}/reviewers/${reviewer}`, { id: reviewer, vote }, {}, { retry: false });
+        const saved = await tfsGet(endpoint);
+        if (saved.lastMergeSourceCommit?.commitId !== sha || saved.targetRefName !== pr.targetRefName ||
+            !saved.reviewers?.some(item => item.id === reviewer && item.vote === vote))
+          throw new Error("Não foi possível confirmar o voto na revisão solicitada. Confira o PR.");
+      }
+      return { repository, pullRequestId: parsedRef.id, decision, vote, sha, changed: current !== vote };
     },
   });
 }
