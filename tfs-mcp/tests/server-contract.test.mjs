@@ -28,7 +28,10 @@ test("publishes the complete safe tool contract", async () => {
     assert(client.getInstructions().includes('#{work_item_id}: '));
     assert(client.getInstructions().includes('preserve board position'));
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 42);
+    assert.equal(tools.length, 43);
+    const vote = tools.find(tool => tool.name === "tfs_set_pr_vote");
+    assert.deepEqual(vote.inputSchema.properties.decision.enum, ["approve", "reject", "waiting_for_author"]);
+    assert.equal(vote.annotations.readOnlyHint, false);
     const names = new Set(tools.map((tool) => tool.name));
     for (const name of ["tfs_create_pr", "tfs_update_pr"]) {
       const schema = tools.find(tool => tool.name === name).inputSchema;

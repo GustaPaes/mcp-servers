@@ -69,7 +69,7 @@ for (const invalid of [
 for (const isDraft of [true, false]) {
   test(`creation sends isDraft=${isDraft} in the initial POST and confirms persisted state`, async () => {
     await withServer(!isDraft, async requests => {
-      const result = await toolCreatePR({ ...metadata, source_branch: "feature/exemplo", target_branch: "develop", isDraft });
+      const result = await toolCreatePR({ ...metadata, source_branch: "feature/exemplo", target_branch: "develop", isDraft, auto_complete: false });
       assert.equal(result.isDraft, isDraft);
       assert.deepEqual(requests.map(request => request.method), ["POST", "GET"]);
       assert.equal(requests[0].body.isDraft, isDraft);
