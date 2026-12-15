@@ -34,7 +34,7 @@ import {
 import * as ownership from "../../safety/ownership.js";
 
 const compartmentField = (z) =>
-  CompartmentOcid.default(config.defaultCompartmentOcid ?? undefined);
+  config.defaultCompartmentOcid ? CompartmentOcid.prefault(config.defaultCompartmentOcid) : CompartmentOcid;
 
 // ==========================================================================
 // VAULT
