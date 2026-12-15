@@ -50,6 +50,9 @@ function parseCsv(value) {
     .filter(Boolean);
 }
 
+export const PR_AUTO_COMPLETE = process.env.TFS_PR_AUTO_COMPLETE === "true";
+export const PR_KEEP_BRANCHES = parseCsv(process.env.TFS_PR_KEEP_BRANCHES);
+
 function unique(values) {
   return [...new Set(values.filter(Boolean))];
 }

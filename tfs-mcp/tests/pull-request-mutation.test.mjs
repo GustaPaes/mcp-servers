@@ -11,9 +11,11 @@ process.env.TFS_COLLECTION = "ExampleCollection";
 process.env.TFS_PROJECT = "ExampleProject";
 process.env.TFS_REPO = "example-repo";
 process.env.TFS_PAT = "synthetic-test-pat";
+process.env.TFS_PR_AUTO_COMPLETE = "false";
+process.env.TFS_PR_KEEP_BRANCHES = "shared/*";
 process.env.TFS_AUDIT_LOG_PATH = auditPath;
 
-const { toolCreatePR, toolUpdatePR } = await import("../src/tools/pull-request.js");
+const { toolCreatePR, toolUpdatePR, toolSetPRVote } = await import("../src/tools/pull-request.js");
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -21,6 +23,94 @@ function jsonResponse(body, status = 200) {
     headers: { "Content-Type": "application/json" },
   });
 }
+
+test("auto-complete respects protected and shared sources, draft and explicit opt-out", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  for (const scenario of ["topic", "policy", "locked", "default", "shared/topic", "other", "keep", "draft", "manual", "failed"]) {
+    const pr = {
+      pullRequestId: 42, repository: { id: "repo-id" }, status: "active", createdBy: { id: "user-id" },
+      sourceRefName: "refs/heads/" + scenario, targetRefName: "refs/heads/develop", isDraft: scenario === "draft",
+    };
+    let patch;
+    globalThis.fetch = async (url, options) => {
+      const path = new URL(url).pathname;
+      if (options.method === "POST") return jsonResponse(pr);
+      if (options.method === "PATCH") {
+        patch = JSON.parse(options.body);
+        return jsonResponse(pr);
+      }
+      if (path.endsWith("/pullrequests/42")) return jsonResponse(scenario === "failed" ? pr : { ...pr, ...patch });
+      if (path.endsWith("/refs")) return jsonResponse({ value: [{ name: pr.sourceRefName, isLocked: scenario === "locked" }] });
+      if (path.endsWith("/configurations")) return jsonResponse({ value: scenario === "policy" ? [{ isEnabled: true, isBlocking: true }] : [] });
+      if (path.endsWith("/pullrequests")) {
+        const source = new URL(url).searchParams.has("searchCriteria.sourceRefName");
+        return jsonResponse({ value: source ? [pr] : scenario === "other" ? [{ pullRequestId: 99 }] : [] });
+      }
+      return jsonResponse({ defaultBranch: "refs/heads/default" });
+    };
+    const result = await toolCreatePR({
+      source_branch: scenario, target_branch: "develop", titulo: "ajusta o fluxo de entrega",
+      resumo: "valida a configuração de conclusão do pedido", auto_complete: scenario !== "manual",
+      isDraft: pr.isDraft, delete_source_branch: scenario !== "keep", confirm: true,
+      requestedBy: "teste", reason: "validar conclusão",
+    });
+    if (pr.isDraft || scenario === "manual") {
+      assert.equal(patch, undefined);
+      continue;
+    }
+    assert.deepEqual(patch.autoCompleteSetBy, pr.createdBy);
+    assert.deepEqual(patch.completionOptions, {
+      deleteSourceBranch: ["topic", "failed"].includes(scenario), bypassPolicy: false, transitionWorkItems: false,
+    }, scenario);
+    assert.equal(result.partial, scenario === "failed");
+  }
+});
+
+test("votes only as the authenticated reviewer and verifies the reviewed revision", async t => {
+  const id = "12345678-1234-4123-8123-123456789abc";
+  const sha = "a".repeat(40);
+  const pr = { pullRequestId: 42, status: "active", sourceRefName: "refs/heads/feature",
+    targetRefName: "refs/heads/integration", lastMergeSourceCommit: { commitId: sha }, reviewers: [] };
+  const input = { id: 42, repo: "example-repo", expected_sha: sha, decision: "approve" };
+  const writes = [];
+  let ignore = false;
+  let changeHead = false;
+  t.after(() => fs.rmSync(auditPath, { force: true }));
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const path = new URL(url).pathname;
+    if (path === "/ExampleCollection/_apis/connectionData") {
+      assert.equal(new URL(url).searchParams.get("api-version"), "7.0-preview.1");
+      if (changeHead) pr.lastMergeSourceCommit.commitId = "b".repeat(40);
+      return jsonResponse({ authenticatedUser: { id } });
+    }
+    if (options.method === "PUT") {
+      assert.ok(path.endsWith(`/pullrequests/42/reviewers/${id}`));
+      const body = JSON.parse(options.body);
+      assert.equal(body.id, id);
+      writes.push(body.vote);
+      if (!ignore) pr.reviewers = [body];
+      return jsonResponse(body);
+    }
+    assert.ok(path.endsWith("/pullrequests/42"));
+    return jsonResponse(pr);
+  });
+  assert.equal((await toolSetPRVote({ ...input, dry_run: true })).willMutate, false);
+  await assert.rejects(toolSetPRVote({ ...input, decision: "unexpected" }));
+  await assert.rejects(toolSetPRVote({ ...input, expected_sha: "c".repeat(40) }), /divergente/);
+  assert.equal((await toolSetPRVote(input)).changed, true);
+  assert.equal((await toolSetPRVote(input)).changed, false);
+  await toolSetPRVote({ ...input, decision: "waiting_for_author" });
+  await toolSetPRVote({ ...input, decision: "reject" });
+  assert.deepEqual(writes, [10, -5, -10]);
+  ignore = true;
+  await assert.rejects(toolSetPRVote(input), /confirmar o voto/);
+  changeHead = true;
+  await assert.rejects(toolSetPRVote(input), /mudou/);
+  assert.equal(writes.length, 4);
+  pr.status = "completed";
+  await assert.rejects(toolSetPRVote(input), /inativo/);
+});
 
 test("confirmed PR creation writes and audits a real work item ArtifactLink", async () => {
   const previousFetch = globalThis.fetch;

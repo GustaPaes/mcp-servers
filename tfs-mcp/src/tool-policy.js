@@ -35,6 +35,7 @@ export const TOOL_POLICY = Object.freeze({
   tfs_work_item_create: WRITE({ idempotent: false }),
   tfs_create_pr: WRITE({ idempotent: false }),
   tfs_update_pr: WRITE(),
+  tfs_set_pr_vote: WRITE(),
   tfs_pipeline_upsert: WRITE({ risk: TOOL_RISK.DESTRUCTIVE }),
   tfs_branch_policy_upsert: WRITE({ risk: TOOL_RISK.DESTRUCTIVE }),
   tfs_policy_list: READ(),
