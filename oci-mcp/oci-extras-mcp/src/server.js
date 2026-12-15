@@ -33,7 +33,7 @@ export const ToolOutputSchema = z.object({
   ok: z.boolean(),
   data: z.unknown().optional(),
   errors: z.array(z.string()).optional(),
-  meta: z.record(z.unknown()).optional(),
+  meta: z.record(z.string(), z.unknown()).optional(),
 }).strict();
 
 function envelope(result, name) {
