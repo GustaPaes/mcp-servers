@@ -1,0 +1,61 @@
+name: Merge validated Dependabot patches
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  merge:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      # This job runs on the default branch. Never check out or execute PR code here.
+      - name: Merge only the tested npm patch group
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+
+          const { repository, workflow_run: run } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH));
+          const [tested] = run.pull_requests;
+          if (run.pull_requests.length !== 1 || tested.base.ref !== repository.default_branch ||
+              tested.head.sha !== run.head_sha) process.exit(0);
+
+          function api(path, ...args) {
+            return JSON.parse(execFileSync('gh', ['api', `repos/${repository.full_name}/${path}`, ...args]));
+          }
+
+          const path = `pulls/${tested.number}`;
+          const pr = api(path);
+          if (pr.user.login !== 'dependabot[bot]' || pr.draft || pr.state !== 'open' ||
+              pr.requested_reviewers.length || pr.requested_teams.length ||
+              pr.head.repo?.id !== repository.id || pr.head.sha !== tested.head.sha ||
+              pr.base.ref !== tested.base.ref || pr.base.sha !== tested.base.sha ||
+              !/^dependabot\/npm_and_yarn\/.+\/security-patches-[a-f0-9]+$/.test(pr.head.ref)) process.exit(0);
+
+          const files = api(`${path}/files`);
+          if (!files.length || files.length !== pr.changed_files || files.some(file =>
+              file.status !== 'modified' || !/^[\w/-]+\/package(-lock)?\.json$/.test(file.filename))) process.exit(0);
+
+          // Keep contested PRs manual even when main does not require reviews.
+          const reviews = api(`${path}/reviews`, '--paginate', '--slurp').flat();
+          if (reviews.some(review => review.state === 'CHANGES_REQUESTED') ||
+              api(`git/ref/heads/${tested.base.ref}`).object.sha !== tested.base.sha) process.exit(0);
+
+          const result = api(`${path}/merge`, '--method', 'PUT', '-f', `sha=${tested.head.sha}`, '-f', 'merge_method=merge');
+          if (!result.merged) throw new Error('GitHub did not merge the validated revision.');
+          NODE
