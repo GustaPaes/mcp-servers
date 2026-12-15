@@ -42,6 +42,7 @@ jobs:
           const path = `pulls/${tested.number}`;
           const pr = api(path);
           if (pr.user.login !== 'dependabot[bot]' || pr.draft || pr.state !== 'open' ||
+              pr.requested_reviewers.length || pr.requested_teams.length ||
               pr.head.repo?.id !== repository.id || pr.head.sha !== tested.head.sha ||
               pr.base.ref !== tested.base.ref || pr.base.sha !== tested.base.sha ||
               !/^dependabot\/npm_and_yarn\/.+\/security-patches-[a-f0-9]+$/.test(pr.head.ref)) process.exit(0);
@@ -49,6 +50,11 @@ jobs:
           const files = api(`${path}/files`);
           if (!files.length || files.length !== pr.changed_files || files.some(file =>
               file.status !== 'modified' || !/^[\w/-]+\/package(-lock)?\.json$/.test(file.filename))) process.exit(0);
+
+          // Keep contested PRs manual even when main does not require reviews.
+          const reviews = api(`${path}/reviews`, '--paginate', '--slurp').flat();
+          if (reviews.some(review => review.state === 'CHANGES_REQUESTED') ||
+              api(`git/ref/heads/${tested.base.ref}`).object.sha !== tested.base.sha) process.exit(0);
 
           const result = api(`${path}/merge`, '--method', 'PUT', '-f', `sha=${tested.head.sha}`, '-f', 'merge_method=merge');
           if (!result.merged) throw new Error('GitHub did not merge the validated revision.');
